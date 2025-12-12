@@ -1,0 +1,111 @@
+# src/honeypot.py
+import socket
+import json
+import os
+from datetime import datetime
+
+class Honeypot:
+    def __init__(self):
+        base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        cfg_path = os.path.join(base, "config", "settings.json")
+        settings = json.load(open(cfg_path))
+        self.host = settings.get("host", "127.0.0.1")
+        self.port = int(settings.get("port", 2222))
+        self.log_file = settings.get("log_file", "./logs/attacks.log")
+        os.makedirs(os.path.dirname(os.path.abspath(self.log_file)), exist_ok=True)
+
+    def _log(self, obj):
+        # Accept either string or dict
+        ts = datetime.utcnow().isoformat() + "Z"
+        line = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)
+        with open(self.log_file, "a", encoding="utf-8") as f:
+            f.write(f"{ts} {line}\n")
+
+    def _fake_response(self, cmd):
+        # Simple fake responses to make the session feel real
+        cmd_lower = cmd.strip().split()[0] if cmd.strip() else ""
+        if cmd_lower in ("ls", "dir"):
+            return "file1.txt  README.md  src  config\n"
+        if cmd_lower == "whoami":
+            return "root\n"
+        if cmd_lower == "pwd":
+            return "/home/user\n"
+        if cmd_lower.startswith("cat"):
+            return "root:x:0:0:root:/root:/bin/bash\n"
+        return f"bash: {cmd.strip()}: command not found\n"
+
+    def start(self):
+        print(f"[+] Honeypot running on {self.host}:{self.port}")
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((self.host, self.port))
+        sock.listen(5)
+
+        try:
+            while True:
+                client, addr = sock.accept()
+                client_ip, client_port = addr[0], addr[1]
+                self._log({"event": "connection", "ip": client_ip, "port": client_port})
+                print(f"[!] Connection from {client_ip}:{client_port}")
+
+                try:
+                    # set a reasonable timeout so malicious clients can't hang the server
+                    client.settimeout(120)
+                    # send initial banner
+                    banner = b"Welcome to the system. Type 'help' for commands.\n"
+                    client.sendall(banner)
+
+                    # read client input line-by-line until they close or timeout
+                    buffer = b""
+                    while True:
+                        try:
+                            data = client.recv(1024)
+                        except socket.timeout:
+                            # timeout: close connection
+                            break
+                        if not data:
+                            break  # client closed
+                        buffer += data
+                        # if we see newline(s), split and process each full line
+                        while b"\n" in buffer or b"\r" in buffer:
+                            # split at first newline
+                            if b"\r\n" in buffer:
+                                line, buffer = buffer.split(b"\r\n", 1)
+                            elif b"\n" in buffer:
+                                line, buffer = buffer.split(b"\n", 1)
+                            else:
+                                line, buffer = buffer.split(b"\r", 1)
+                            # decode and clean
+                            try:
+                                cmd = line.decode("utf-8", errors="replace").strip()
+                            except Exception:
+                                cmd = "<non-decodable-bytes>"
+                            if cmd:
+                                # log the command
+                                self._log({"event": "cmd", "ip": client_ip, "port": client_port, "cmd": cmd})
+                                print(f"[cmd] {client_ip}:{client_port} -> {cmd}")
+                                # send a fake response to the attacker so they stay engaged
+                                resp = self._fake_response(cmd)
+                                try:
+                                    client.sendall(resp.encode("utf-8", errors="replace"))
+                                except Exception:
+                                    pass
+                    # final flush: if any remaining buffer, log it
+                    if buffer:
+                        try:
+                            rem = buffer.decode("utf-8", errors="replace").strip()
+                        except Exception:
+                            rem = "<non-decodable-bytes>"
+                        if rem:
+                            self._log({"event": "cmd", "ip": client_ip, "port": client_port, "cmd": rem})
+                except Exception as e:
+                    self._log({"event": "error", "ip": client_ip, "port": client_port, "error": str(e)})
+                finally:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+                    self._log({"event": "disconnect", "ip": client_ip, "port": client_port})
+        except KeyboardInterrupt:
+            print("\n[!] Shutting down honeypot")
+            sock.close()
